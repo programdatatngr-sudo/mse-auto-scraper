@@ -1,2 +1,5 @@
 playwright
-requests
+pandas
+lxml
+gspread
+google-auth
