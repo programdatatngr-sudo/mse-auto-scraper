@@ -34,44 +34,54 @@ def scrape_mse():
 
         print("Хуудас руу орж байна...")
         page.goto(url, wait_until="domcontentloaded")
-        
-        # Хуудасны контент ачаалахыг хүлээх
         try:
             page.wait_for_load_state("networkidle", timeout=25000)
         except Exception:
-            print("networkidle timeout болсон ч үргэлжлүүлнэ...")
+            pass
 
-        page.wait_for_timeout(5000)
-
+        # Хүснэгтийн мөр/өгөгдөл ачаалах хүртэл хүлээх
+        page.wait_for_timeout(6000)
         html = page.content()
-        body_text = page.inner_text("body")
+
+        # 1. Эхлээд стандарт HTML table байгаа эсэхийг шалгах
+        try:
+            tables = pd.read_html(html)
+        except ValueError:
+            tables = []
+
+        if tables:
+            df = max(tables, key=lambda t: len(t))
+            if isinstance(df.columns, pd.MultiIndex):
+                new_cols = []
+                for col in df.columns.values:
+                    parts = [str(c).strip() for c in col if 'Unnamed' not in str(c)]
+                    unique_parts = list(dict.fromkeys(parts))
+                    new_cols.append(" - ".join(unique_parts))
+                df.columns = new_cols
+            df = df.dropna(how="all").fillna("")
+            browser.close()
+            print(f"HTML хүснэгтээс уншлаа: {len(df)} мөр")
+            return df
+
+        # 2. Хэрэв <table> байхгүй бол role="row" эсвэл хүснэгтийн мөрүүдийг унших
+        rows_data = page.evaluate("""() => {
+            const rows = Array.from(document.querySelectorAll('tr, [role="row"]'));
+            return rows.map(r => {
+                const cells = Array.from(r.querySelectorAll('th, td, [role="cell"], [role="columnheader"]'));
+                return cells.map(c => c.innerText.trim());
+            }).filter(r => r.length > 1);
+        }""")
         browser.close()
 
-    # HTML дотроос хүснэгтүүдийг унших
-    try:
-        tables = pd.read_html(html)
-    except ValueError:
-        tables = []
+        if not rows_data:
+            raise ValueError("Хүснэгтийн мөрүүд олдсонгүй.")
 
-    if tables:
-        # Хамгийн олон мөртэй хүснэгтийг сонгох
-        df = max(tables, key=lambda t: len(t))
-        if isinstance(df.columns, pd.MultiIndex):
-            new_cols = []
-            for col in df.columns.values:
-                parts = [str(c).strip() for c in col if 'Unnamed' not in str(c)]
-                unique_parts = list(dict.fromkeys(parts))
-                new_cols.append(" - ".join(unique_parts))
-            df.columns = new_cols
-
+        max_cols = max(len(r) for r in rows_data)
+        normalized = [r + [""] * (max_cols - len(r)) for r in rows_data]
+        df = pd.DataFrame(normalized[1:], columns=normalized[0] if len(normalized) > 1 else [f"Col_{i}" for i in range(max_cols)])
         df = df.dropna(how="all").fillna("")
-        print(f"HTML хүснэгт олдлоо: {len(df)} мөр, {len(df.columns)} багана")
+        print(f"Мөрүүдээс уншлаа: {len(df)} мөр")
         return df
-
-    # Хэрэв <table> олдоогүй бол хуудасны эхний хэсгийн текстийг лог дээр хэвлэж шалгах
-    print("HTML <table> олдсонгүй! Хуудасны текстийн хэсэг:")
-    print(body_text[:1500])
-    raise ValueError("Хүснэгтийн өгөгдөл олдсонгүй.")
 
 def update_google_sheet(df):
     ub_tz = timezone(timedelta(hours=8))
