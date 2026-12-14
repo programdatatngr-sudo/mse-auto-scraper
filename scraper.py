@@ -19,8 +19,24 @@ client = gspread.authorize(creds)
 SPREADSHEET_ID = os.environ["SPREADSHEET_ID"]
 sheet = client.open_by_key(SPREADSHEET_ID).sheet1
 
+
+def extract_json_records(obj, found):
+    if isinstance(obj, dict):
+        # Хэрэв хувьцааны арилжааны объект шиг талбарууд байвал хадгалах
+        keys_lower = {str(k).lower() for k in obj.keys()}
+        if any(k in keys_lower for k in {"symbol", "ticker", "code", "lastprice", "closeprice", "openprice", "volume"}):
+            found.append(obj)
+        for v in obj.values():
+            extract_json_records(v, found)
+    elif isinstance(obj, list):
+        for item in obj:
+            extract_json_records(item, found)
+
+
 def scrape_mse():
     url = "https://www.mse.mn/todays-trade"
+    api_records = []
+
     with sync_playwright() as p:
         browser = p.chromium.launch(
             headless=True,
@@ -33,6 +49,17 @@ def scrape_mse():
         page = context.new_page()
         page.set_default_timeout(60000)
 
+        def on_response(response):
+            try:
+                ct = response.headers.get("content-type", "")
+                if "application/json" in ct:
+                    data = response.json()
+                    extract_json_records(data, api_records)
+            except Exception:
+                pass
+
+        page.on("response", on_response)
+
         print("Хуудас руу орж байна...")
         page.goto(url, wait_until="domcontentloaded")
         try:
@@ -40,81 +67,70 @@ def scrape_mse():
         except Exception:
             pass
 
-        # Хуудасны бүх элемент ачаалах хүртэл доош гүйлгэх
-        page.evaluate("""async () => {
-            for (let i = 0; i < 10; i++) {
-                window.scrollBy(0, 1000);
-                await new Promise(r => setTimeout(r, 400));
-            }
-            window.scrollTo(0, 0);
-        }""")
-        page.wait_for_timeout(4000)
-
-        # Хуудасны харагдах текстийг мөрөөр нь авах
+        page.wait_for_timeout(5000)
         raw_text = page.evaluate("() => document.body.innerText")
         browser.close()
 
-        lines = [line.strip() for line in raw_text.splitlines() if line.strip()]
-        print(f"Нийт уншигдсан мөр: {len(lines)}")
-
-        # "Симбол" эсвэл "Тухайн өдрийн ханш" гарчгийн дараах хэсгээс эхлэх
-        start_idx = 0
-        for idx, line in enumerate(lines):
-            if line in ("Симбол", "Тухайн өдрийн ханш"):
-                start_idx = idx
-                break
-
-        sub_lines = lines[start_idx:]
-
-        # Монгол биржийн тикерүүд: 2-8 том латин үсэг/тоо (жишээ: AARD, ADB, TDB, MSE, XAC, APU...)
-        symbol_re = re.compile(r"^[A-Z][A-Z0-9]{1,7}$")
-        ignore_tokens = {
-            "API", "IPO", "UUB", "MSE", "UTC", "USD", "MNT", "EUR", "CNY",
-            "PDF", "XML", "CSV", "ID", "URL", "HTTP", "HTTPS", "FAQ"
-        }
-
-        rows = []
-        current_row = None
-
-        for item in sub_lines:
-            # Хэрэв мөр нь цэвэр тикер код бол шинэ хувьцааны мөр эхэлнэ
-            if symbol_re.match(item) and item not in ignore_tokens:
-                if current_row is not None:
-                    rows.append(current_row)
-                current_row = [item]
-            else:
-                if current_row is not None:
-                    # Хэрэв доод талын footer/цэс рүү орсон бол зогсоох
-                    if item in ("Монголын хөрөнгийн бирж", "Холбоо барих", "Нууцлалын бодлого"):
-                        break
-                    current_row.append(item)
-
-        if current_row is not None:
-            rows.append(current_row)
-
-        # Зөвхөн бодит арилжааны мөрүүдийг шүүх (өөрөөр хэлбэл дараа нь тоо/утга дагуулсан мөрүүд)
-        valid_rows = [r for r in rows if len(r) >= 2]
-
-        if not valid_rows:
-            # Хэрэв огт тикер танигдаагүй бол бүх мөрийг шууд Sheet рүү гаргана
-            df = pd.DataFrame({"Raw_Lines": lines})
-            print("Тикер олдсонгүй, бүх мөрийг шууд хадгална.")
-            return df
-
-        max_cols = max(len(r) for r in valid_rows)
-        base_headers = [
-            "Симбол", "Нээлт", "Дээд", "Доод", "Сүүлийн ханш",
-            "Өмнөх өдрийн хаалт", "Хаалтын ханш", "Өөрчлөлт", "Өөрчлөлт /%/",
-            "Ширхэг", "Нийт мөнгөн дүн", "Авах тоо", "Авах үнэ", "Зарах тоо", "Зарах үнэ"
-        ]
-        headers = base_headers[:max_cols]
-        while len(headers) < max_cols:
-            headers.append(f"Багана_{len(headers) + 1}")
-
-        normalized = [r + [""] * (max_cols - len(r)) for r in valid_rows]
-        df = pd.DataFrame(normalized, columns=headers)
-        print(f"Бэлтгэсэн мөрүүд: {len(df)} хувьцаа, {len(df.columns)} багана")
+    # 1. Хэрэв API-аас шууд JSON арилжааны дата олдсон бол тэрийг цэвэр хүснэгт болгох
+    if len(api_records) >= 5:
+        df = pd.DataFrame(api_records).drop_duplicates().fillna("")
+        print(f"API JSON-оос уншлаа: {len(df)} мөр, {len(df.columns)} багана")
         return df
+
+    # 2. Үгүй бол хуудасны мөрүүдийг бүтнээр нь хэвлэж, шинжилж бичих
+    lines = [line.strip() for line in raw_text.splitlines() if line.strip()]
+    print(f"Нийт мөр: {len(lines)}")
+    for i, l in enumerate(lines[:80]):
+        print(f"{i}: {l}")
+
+    # "Симбол"-ын дараах бүх мөрийг 15 баганын блок болгон хуваах (хүснэгтийн бүтцээр)
+    start_idx = 0
+    for idx, line in enumerate(lines):
+        if line == "Симбол":
+            start_idx = idx
+            break
+
+    # Толгойн хэсгийг алгасаж эхний тикер (том үсэгтэй код)-ийг олох
+    symbol_re = re.compile(r"^[A-Z]{2,8}$")
+    first_sym_idx = None
+    for idx in range(start_idx, len(lines)):
+        if symbol_re.match(lines[idx]) and lines[idx] not in {"API", "IPO", "UUB", "MSE", "UTC"}:
+            first_sym_idx = idx
+            break
+
+    if first_sym_idx is None:
+        return pd.DataFrame({"Page_Text": lines})
+
+    data_lines = lines[first_sym_idx:]
+    # Дараагийн том үсэгтэй тикер тааралдах бүрт шинэ хувьцааны мөр эхэлнэ
+    rows = []
+    cur = []
+    for item in data_lines:
+        if item in ("Монголын хөрөнгийн бирж", "Холбоо барих", "Тусламж"):
+            break
+        if symbol_re.match(item) and item not in {"API", "IPO", "UUB", "MSE", "UTC"}:
+            if cur:
+                rows.append(cur)
+            cur = [item]
+        else:
+            if cur:
+                cur.append(item)
+    if cur:
+        rows.append(cur)
+
+    rows = [r for r in rows if len(r) >= 2]
+    max_cols = max((len(r) for r in rows), default=1)
+    base_headers = [
+        "Симбол", "Нээлт", "Дээд", "Доод", "Сүүлийн ханш",
+        "Өмнөх өдрийн хаалт", "Хаалтын ханш", "Өөрчлөлт", "Өөрчлөлт /%/",
+        "Ширхэг", "Нийт мөнгөн дүн", "Авах тоо", "Авах үнэ", "Зарах тоо", "Зарах үнэ"
+    ]
+    headers = base_headers[:max_cols] + [f"Багана_{i+1}" for i in range(len(base_headers), max_cols)]
+    normalized = [r + [""] * (max_cols - len(r)) for r in rows]
+    df = pd.DataFrame(normalized, columns=headers).fillna("")
+    print(f"Тексээс уншсан мөр: {len(df)}")
+    return df
+
 
 def update_google_sheet(df):
     ub_tz = timezone(timedelta(hours=8))
@@ -125,7 +141,8 @@ def update_google_sheet(df):
 
     data = [df.columns.values.tolist()] + df.values.tolist()
     sheet.update(range_name="A2", values=data)
-    print(f"Google Sheet амжилттай шинэчлэгдлээ: {len(df)} мөр ({now_ub})")
+    print(f"Google Sheet шинэчлэгдлээ: {len(df)} мөр ({now_ub})")
+
 
 if __name__ == "__main__":
     df = scrape_mse()
