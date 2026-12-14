@@ -24,8 +24,8 @@ jobs:
           playwright install chromium
           playwright install-deps chromium
 
-      - name: Run MSE Scraper
-        env:
-          GCP_CREDENTIALS: ${{ secrets.GCP_CREDENTIALS }}
-          SPREADSHEET_ID: ${{ secrets.SPREADSHEET_ID }}
-        run: python scraper.py
+- name: Run MSE Scraper
+     env:
+       GCP_CREDENTIALS: ${{ secrets.GCP_CREDENTIALS }}
+       SPREADSHEET_ID: ${{ secrets.SPREADSHEET_ID }}
+     run: xvfb-run --auto-servernum python scraper.py
