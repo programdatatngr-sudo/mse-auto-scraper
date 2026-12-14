@@ -1,6 +1,6 @@
 import os
 import json
-from io import StringIO
+import re
 import pandas as pd
 import gspread
 from google.oauth2.service_account import Credentials
@@ -40,65 +40,67 @@ def scrape_mse():
         except Exception:
             pass
 
-        page.wait_for_timeout(6000)
-        print("Хуудасны гарчиг:", page.title())
-        print("Одоогийн URL:", page.url)
-        html = page.content()
+        # Доош гүйлгэж бүх мөрийг ачаалуулах
+        page.evaluate("async () => { for (let i = 0; i < 6; i++) { window.scrollBy(0, 800); await new Promise(r => setTimeout(r, 500)); } window.scrollTo(0, 0); }")
+        page.wait_for_timeout(4000)
 
-        # 1. Стандарт HTML <table> шалгах (ямар ч алдаа гарсан програмыг унагахгүй)
-        tables = []
-        try:
-            tables = pd.read_html(StringIO(html))
-        except Exception as e:
-            print(f"pd.read_html алгаслаа: {type(e).__name__}")
-
-        if tables:
-            df = max(tables, key=lambda t: len(t))
-            if isinstance(df.columns, pd.MultiIndex):
-                new_cols = []
-                for col in df.columns.values:
-                    parts = [str(c).strip() for c in col if 'Unnamed' not in str(c)]
-                    unique_parts = list(dict.fromkeys(parts))
-                    new_cols.append(" - ".join(unique_parts))
-                df.columns = new_cols
-            df = df.dropna(how="all").fillna("")
-            browser.close()
-            print(f"HTML хүснэгтээс уншлаа: {len(df)} мөр")
-            return df
-
-        # 2. Хүснэгтийн мөрүүдийг (tr эсвэл role="row") хөтөч дотроос шууд унших
-        rows_data = page.evaluate("""() => {
-            const rows = Array.from(document.querySelectorAll('tr, [role="row"]'));
-            return rows.map(r => {
-                const cells = Array.from(r.querySelectorAll('th, td, [role="cell"], [role="columnheader"]'));
-                return cells.map(c => c.innerText.trim());
-            }).filter(r => r.length > 1);
-        }""")
-        
-        body_snippet = page.evaluate("() => document.body.innerText.slice(0, 500)")
+        # Хуудасны бүх харагдах текстийг мөрөөр нь авах
+        raw_text = page.evaluate("() => document.body.innerText")
         browser.close()
 
-        if not rows_data:
-            print("Хуудасны текст:", body_snippet)
-            raise RuntimeError("Хуудаснаас хүснэгтийн мөр олдсонгүй.")
+        lines = [line.strip() for line in raw_text.splitlines() if line.strip()]
+        print(f"Нийт уншигдсан мөрийн тоо: {len(lines)}")
 
-        max_cols = max(len(r) for r in rows_data)
-        normalized = [r + [""] * (max_cols - len(r)) for r in rows_data]
-        headers = normalized[0] if len(normalized) > 1 else [f"Col_{i}" for i in range(max_cols)]
-        clean_headers = []
-        seen = {}
-        for idx, h in enumerate(headers):
-            name = h if h else f"Col_{idx+1}"
-            if name in seen:
-                seen[name] += 1
-                name = f"{name}_{seen[name]}"
+        # Хувьцааны кодууд ихэвчлэн 3-6 том үсэгтэй байдаг (жишээ: AARD, ADB, AIC, APU, TDB, MSE...)
+        # Эхний тохирох символын байрлалаас эхлэн бүлэглэж хүснэгт үүсгэнэ
+        symbol_pattern = re.compile(r"^[A-Z0-9]{2,8}$")
+
+        # "Симбол" толгой байгаа эсэхийг олох
+        start_idx = 0
+        for idx, line in enumerate(lines):
+            if line == "Симбол":
+                start_idx = idx
+                break
+
+        sub_lines = lines[start_idx:]
+
+        # Хувьцааны мөрүүдийг олох: Том үсгээр бичигдсэн тикер код гарч ирэх бүрт шинэ бичлэг эхэлнэ
+        rows = []
+        current_row = None
+
+        for item in sub_lines:
+            # Хэрэв зөвхөн том үсэг/тоо (жишээ нь AARD, ADB) ба өмнөх мөр гүйцсэн эсвэл эхнийх бол
+            if symbol_pattern.match(item) and item not in {"API", "IPO", "UUB", "MSE", "UTC", "USD", "MNT"}:
+                if current_row and len(current_row) >= 5:
+                    rows.append(current_row)
+                current_row = [item]
             else:
-                seen[name] = 0
-            clean_headers.append(name)
+                if current_row is not None:
+                    current_row.append(item)
 
-        df = pd.DataFrame(normalized[1:], columns=clean_headers)
-        df = df.dropna(how="all").fillna("")
-        print(f"Мөрүүдээс уншлаа: {len(df)} мөр, {len(df.columns)} багана")
+        if current_row and len(current_row) >= 5:
+            rows.append(current_row)
+
+        if not rows:
+            # Хэрэв тикерээр бүлэглэж чадаагүй бол бүх мөрийг нэг баганад хадгална
+            df = pd.DataFrame({"Raw_Text": lines})
+            print("Тикерээр бүлэглэж чадсангүй, түүхий мөрүүдийг хадгална.")
+            return df
+
+        max_cols = max(len(r) for r in rows)
+        headers = [
+            "Симбол", "Нээлт", "Дээд", "Доод", "Сүүлийн ханш",
+            "Өмнөх өдрийн хаалт", "Хаалтын ханш", "Өөрчлөлт", "Өөрчлөлт /%/",
+            "Ширхэг", "Нийт мөнгөн дүн"
+        ]
+        # Илүү багана байвал нэмэлт нэр өгөх
+        while len(headers) < max_cols:
+            headers.append(f"Нэмэлт_{len(headers) + 1}")
+        headers = headers[:max_cols]
+
+        normalized_rows = [r + [""] * (max_cols - len(r)) for r in rows]
+        df = pd.DataFrame(normalized_rows, columns=headers)
+        print(f"Хүснэгт бэлэн боллоо: {len(df)} хувьцаа, {len(df.columns)} багана")
         return df
 
 def update_google_sheet(df):
