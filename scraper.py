@@ -1,5 +1,6 @@
 import os
 import json
+from io import StringIO
 import pandas as pd
 import gspread
 from google.oauth2.service_account import Credentials
@@ -40,13 +41,16 @@ def scrape_mse():
             pass
 
         page.wait_for_timeout(6000)
+        print("Хуудасны гарчиг:", page.title())
+        print("Одоогийн URL:", page.url)
         html = page.content()
 
-        # 1. Стандарт HTML <table> шалгах
+        # 1. Стандарт HTML <table> шалгах (ямар ч алдаа гарсан програмыг унагахгүй)
+        tables = []
         try:
-            tables = pd.read_html(html)
-        except ValueError:
-            tables = []
+            tables = pd.read_html(StringIO(html))
+        except Exception as e:
+            print(f"pd.read_html алгаслаа: {type(e).__name__}")
 
         if tables:
             df = max(tables, key=lambda t: len(t))
@@ -62,7 +66,7 @@ def scrape_mse():
             print(f"HTML хүснэгтээс уншлаа: {len(df)} мөр")
             return df
 
-        # 2. Хүснэгтийн мөрүүдийг (tr эсвэл role="row") унших
+        # 2. Хүснэгтийн мөрүүдийг (tr эсвэл role="row") хөтөч дотроос шууд унших
         rows_data = page.evaluate("""() => {
             const rows = Array.from(document.querySelectorAll('tr, [role="row"]'));
             return rows.map(r => {
@@ -70,15 +74,17 @@ def scrape_mse():
                 return cells.map(c => c.innerText.trim());
             }).filter(r => r.length > 1);
         }""")
+        
+        body_snippet = page.evaluate("() => document.body.innerText.slice(0, 500)")
         browser.close()
 
         if not rows_data:
+            print("Хуудасны текст:", body_snippet)
             raise RuntimeError("Хуудаснаас хүснэгтийн мөр олдсонгүй.")
 
         max_cols = max(len(r) for r in rows_data)
         normalized = [r + [""] * (max_cols - len(r)) for r in rows_data]
         headers = normalized[0] if len(normalized) > 1 else [f"Col_{i}" for i in range(max_cols)]
-        # Хоосон эсвэл давхардсан баганын нэрийг өвөрмөц болгох
         clean_headers = []
         seen = {}
         for idx, h in enumerate(headers):
