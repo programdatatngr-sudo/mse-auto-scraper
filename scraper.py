@@ -39,11 +39,10 @@ def scrape_mse():
         except Exception:
             pass
 
-        # Хүснэгтийн мөр/өгөгдөл ачаалах хүртэл хүлээх
         page.wait_for_timeout(6000)
         html = page.content()
 
-        # 1. Эхлээд стандарт HTML table байгаа эсэхийг шалгах
+        # 1. Стандарт HTML <table> шалгах
         try:
             tables = pd.read_html(html)
         except ValueError:
@@ -63,7 +62,7 @@ def scrape_mse():
             print(f"HTML хүснэгтээс уншлаа: {len(df)} мөр")
             return df
 
-        # 2. Хэрэв <table> байхгүй бол role="row" эсвэл хүснэгтийн мөрүүдийг унших
+        # 2. Хүснэгтийн мөрүүдийг (tr эсвэл role="row") унших
         rows_data = page.evaluate("""() => {
             const rows = Array.from(document.querySelectorAll('tr, [role="row"]'));
             return rows.map(r => {
@@ -74,13 +73,26 @@ def scrape_mse():
         browser.close()
 
         if not rows_data:
-            raise ValueError("Хүснэгтийн мөрүүд олдсонгүй.")
+            raise RuntimeError("Хуудаснаас хүснэгтийн мөр олдсонгүй.")
 
         max_cols = max(len(r) for r in rows_data)
         normalized = [r + [""] * (max_cols - len(r)) for r in rows_data]
-        df = pd.DataFrame(normalized[1:], columns=normalized[0] if len(normalized) > 1 else [f"Col_{i}" for i in range(max_cols)])
+        headers = normalized[0] if len(normalized) > 1 else [f"Col_{i}" for i in range(max_cols)]
+        # Хоосон эсвэл давхардсан баганын нэрийг өвөрмөц болгох
+        clean_headers = []
+        seen = {}
+        for idx, h in enumerate(headers):
+            name = h if h else f"Col_{idx+1}"
+            if name in seen:
+                seen[name] += 1
+                name = f"{name}_{seen[name]}"
+            else:
+                seen[name] = 0
+            clean_headers.append(name)
+
+        df = pd.DataFrame(normalized[1:], columns=clean_headers)
         df = df.dropna(how="all").fillna("")
-        print(f"Мөрүүдээс уншлаа: {len(df)} мөр")
+        print(f"Мөрүүдээс уншлаа: {len(df)} мөр, {len(df.columns)} багана")
         return df
 
 def update_google_sheet(df):
